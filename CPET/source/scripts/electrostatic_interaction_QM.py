@@ -34,7 +34,7 @@ def E_nuc_qmmm(x, x_qm, q, q_qm, verbose, track=False):
                 )  # Take care of cases where nuclei overlap in case filtering failed
                 if r < 1e-4:
                     print(
-                        f"Warning: Overlapping nuclei detected at QM index {i} and PDB index {j}. Skipping this interaction, make sure your filtering is set up correctly"
+                        f"Warning: Overlap detected (r < 1e-4 bohr) between point charge {i} and QM nucleus {j}. Skipping this interaction, make sure your filtering is set up correctly if using PDB input"
                     )
                     continue
                 E_nuc += q[i] * q_qm[j] / r
@@ -46,7 +46,7 @@ def E_nuc_qmmm(x, x_qm, q, q_qm, verbose, track=False):
                 )  # Take care of cases where nuclei overlap in case filtering failed
                 if r < 1e-4:
                     print(
-                        f"Warning: Overlapping nuclei detected at QM index {i} and PDB index {j}. Skipping this interaction, make sure your filtering is set up correctly"
+                        f"Warning: Overlap detected (r < 1e-4 bohr) between point charge {i} and QM nucleus {j}. Skipping this interaction, make sure your filtering is set up correctly if using PDB input"
                     )
                     continue
                 E_nuc += q[i] * q_qm[j] / r
@@ -69,13 +69,53 @@ def density_matrix(mo_coeff, mo_occ):
 
     return dm
 
+def read_point_charge_xyz(filename):
+    """Read a point-charge XYZ file with columns: charge, x, y, z."""
+    with open(filename, "r") as f:
+        try:
+            expected_count = int(f.readline().strip())
+        except ValueError:
+            raise ValueError("First line of XYZ file must contain the number of point charges.")
+
+        if expected_count <= 0:
+            raise ValueError("Number of point charges must be positive.")
+
+        data = []
+        for line_number, line in enumerate(f, start=2):
+            if not line.strip():
+                continue
+
+            values = line.split()
+            if len(values) != 4:
+                raise ValueError(f"Invalid XYZ format at line {line_number}: expected 4 columns (charge x y z).")
+
+            try:
+                values = [float(v) for v in values]
+            except ValueError:
+                raise ValueError(f"Non-numeric value encountered at line {line_number}.")
+
+            if not np.all(np.isfinite(values)):
+                raise ValueError(f"Non-finite value encountered at line {line_number}.")
+
+            data.append(values)
+
+    if len(data) != expected_count:
+        raise ValueError(f"XYZ file declares {expected_count} point charges, but contains {len(data)}.")
+
+    data = np.asarray(data, dtype=np.float64)
+    q = data[:, 0]
+    x = data[:, 1:4]
+
+    return x, q
 
 def main():
     parser = argparse.ArgumentParser(
         description="Electrostatic Interaction Analysis of Charge Density with Surrouding Point Charges"
     )
     parser.add_argument("-m", "--molden", help="Molden Input File", required=True)
-    parser.add_argument("-p", "--pdb", help="PDB file with charges", required=True)
+    input_group = parser.add_mutually_exclusive_group(required=True)
+    input_group.add_argument("-p", "--pdb", help="PDB file with charges")
+    input_group.add_argument("--pc-xyz",help="XYZ file containing point charges (charge x y z)")
     parser.add_argument(
         "-r",
         "--res",
@@ -87,7 +127,7 @@ def main():
         "-o",
         "--options",
         help="Path to options file (mainly for filtering purposes).",
-        required=True,
+        default=None,
     )
     parser.add_argument(
         "-v", "--verbose", help="Verbose output", action="store_true", default=False
@@ -102,28 +142,57 @@ def main():
     ANGSTROM_TO_BOHR = 1.8897259886
 
     args = parser.parse_args()
+    if args.pdb is not None and args.options is None:
+        parser.error("--options is required when using --pdb.")
+    if args.pc_xyz is not None and args.options is not None:
+        parser.error("--options cannot be used with --pc-xyz because XYZ filtering is disabled.")
+    if args.pc_xyz is not None and args.res:
+        parser.error("--res cannot be used with --pc-xyz because XYZ files do not contain residue information.")
+
     molden = args.molden
     res = args.res
     verbose = args.verbose
-    options = json.load(open(args.options, "r"))
-    options[
-        "dtype"
-    ] = "float64"  # Ensure that the dtype is set to float64 for consistency
-    options[
-        "CPET_method"
-    ] = "point_field"  # Preventative to ensure that time isn't wasted on creating other attributes
-    options["center"] = [0, 0, 0]
-    calculator_object = calculator(
-        options, args.pdb
-    )  # Creates object, filters, etc. based on options file
-    x = calculator_object.x * ANGSTROM_TO_BOHR  # Convert Angstrom to Bohr
-    q = calculator_object.Q  # Charges in e
-    print(x.dtype, q.dtype)  # Print data types for debugging
-    atom_number = calculator_object.atom_number  # Atomic numbers
-    atom_type = calculator_object.atom_type  # Atomic types
-    resids = calculator_object.resids  # Residue names
-    residue_number = calculator_object.residue_number  # Residue numbers
+    if args.pdb is not None:
+        print(f"Loading point charges from PDB file: {args.pdb}")
+        options = json.load(open(args.options, "r"))
+        options[
+            "dtype"
+        ] = "float64"  # Ensure that the dtype is set to float64 for consistency
+        options[
+            "CPET_method"
+        ] = "point_field"  # Preventative to ensure that time isn't wasted on creating other attributes
+        options["center"] = [0, 0, 0]
+        calculator_object = calculator(
+            options, args.pdb
+        )  # Creates object, filters, etc. based on options file
+        x = calculator_object.x * ANGSTROM_TO_BOHR  # Convert Angstrom to Bohr
+        q = calculator_object.Q  # Charges in e
+        print(x.dtype, q.dtype)  # Print data types for debugging
+        atom_number = calculator_object.atom_number  # Atomic numbers
+        atom_type = calculator_object.atom_type  # Atomic types
+        resids = calculator_object.resids  # Residue names
+        residue_number = calculator_object.residue_number  # Residue numbers
+    else:
+        print(f"Loading point charges from XYZ file: {args.pc_xyz}")
+        x, q = read_point_charge_xyz(args.pc_xyz)
+        x = x * ANGSTROM_TO_BOHR
 
+    x = np.asarray(x, dtype=np.float64)
+    q = np.asarray(q, dtype=np.float64).reshape(-1)
+
+    if x.ndim != 2 or x.shape[1] != 3:
+        raise ValueError(f"Expected coordinates with shape (N, 3), got {x.shape}.")
+    
+    if q.ndim != 1 or len(q) != len(x):
+        raise ValueError(f"Number of charges and coordinates do not match: {len(q)} charges, {len(x)} coordinates.")
+    
+    if len(q) == 0:
+        raise ValueError("No point charges were loaded.")
+    
+    if not np.all(np.isfinite(x)) or not np.all(np.isfinite(q)):
+        raise ValueError("Point-charge coordinates and charges must contain finite values.")
+     
+    print(f"Loaded {len(q)} point charges.")
     print("Parsing Molden file...")
     parsed_molden = tools.molden.parse(molden, verbose=1)
     mol, mo_energy, mo_coeff, mo_occ = parsed_molden[0:4]
@@ -140,9 +209,12 @@ def main():
     print(f"Number of unpaired electrons: {int(float(args.spin)*2)}")
     mol.spin = int(float(args.spin) * 2)
     mol.charge = int(args.charge)
+    print(f"Total system charge (QM + PC): {int(args.charge) + np.sum(q):.8f} e")
     # Create a PySCF molecule object
     mol.build()
     print("Molecule built successfully.")
+    if dm.shape != (mol.nao_nr(), mol.nao_nr()):
+        raise ValueError(f"Density matrix shape {dm.shape} is incompatible with the molecule's {mol.nao_nr()} atomic orbitals.")
 
     if res:
         print(
